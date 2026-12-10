@@ -1,6 +1,7 @@
 import { parseModelDecisions } from "./evidence.ts";
+import { planJudgeRequests } from "./judge-input.ts";
 import type { RelationJudge } from "./ports.ts";
-import type { ModelUsage } from "./types.ts";
+import type { JudgeInput, ModelDecision, ModelUsage } from "./types.ts";
 
 export interface QwenJudgeOptions {
 	readonly baseUrl?: string;
@@ -90,65 +91,101 @@ export function createQwenRelationJudge(options: QwenJudgeOptions = {}): Relatio
 		const timeoutMs = positiveInteger(options.timeoutMs ?? 60_000, "timeoutMs");
 		const maxTokens = positiveInteger(options.maxTokens ?? 4096, "maxTokens");
 		const maxInputCharacters = positiveInteger(options.maxInputCharacters ?? 64_000, "maxInputCharacters");
-		const serialized = JSON.stringify(input);
-		if (serialized.length > maxInputCharacters) {
-			throw new Error(
-				`Relation input exceeds configured character limit: ${serialized.length} > ${maxInputCharacters}`,
-			);
-		}
+		const plan = planJudgeRequests(input, maxInputCharacters);
 		execution?.signal?.throwIfAborted();
-		const timeout = AbortSignal.timeout(timeoutMs);
-		const signal = execution?.signal === undefined ? timeout : AbortSignal.any([timeout, execution.signal]);
 		const started = performance.now();
 		const fetcher = options.fetch ?? globalThis.fetch;
-		let response: Response;
-		try {
-			response = await fetcher(endpoint, {
-				method: "POST",
-				headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
-				body: JSON.stringify({
-					model: modelId,
-					temperature: 0,
-					max_tokens: maxTokens,
-					messages: [
-						{ role: "system", content: instructions },
-						{ role: "user", content: serialized },
-					],
-				}),
-				signal,
-			});
-		} catch (error) {
-			if (error instanceof Error && error.message.includes(apiKey)) {
-				throw new Error(error.message.replaceAll(apiKey, "[redacted]"));
+		const decisions: ModelDecision[] = [];
+		const usages: (ModelUsage | undefined)[] = [];
+		for (const request of plan.requests) {
+			execution?.signal?.throwIfAborted();
+			const timeout = AbortSignal.timeout(timeoutMs);
+			const signal = execution?.signal === undefined ? timeout : AbortSignal.any([timeout, execution.signal]);
+			let response: Response;
+			try {
+				response = await fetcher(endpoint, {
+					method: "POST",
+					headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
+					body: JSON.stringify({
+						model: modelId,
+						temperature: 0,
+						max_tokens: maxTokens,
+						messages: [
+							{ role: "system", content: instructions },
+							{ role: "user", content: JSON.stringify(request) },
+						],
+					}),
+					signal,
+				});
+			} catch (error) {
+				if (error instanceof Error && error.message.includes(apiKey)) {
+					throw new Error(error.message.replaceAll(apiKey, "[redacted]"));
+				}
+				throw error;
 			}
-			throw error;
+			const text = await response.text();
+			const safeText = text.replaceAll(apiKey, "[redacted]");
+			if (!response.ok) throw new Error(`Qwen HTTP ${response.status}: ${safeText}`);
+			let body: unknown;
+			try {
+				body = JSON.parse(text);
+			} catch {
+				throw new Error(`Qwen returned invalid response JSON: ${safeText}`);
+			}
+			let decoded: unknown;
+			const reply = readReply(body);
+			try {
+				decoded = JSON.parse(unwrapJsonFence(reply));
+			} catch {
+				throw new Error(`Qwen returned invalid decision JSON: ${reply.replaceAll(apiKey, "[redacted]")}`);
+			}
+			const parsed = parseModelDecisions(decoded);
+			validateRequestDecisions(request, parsed);
+			decisions.push(...parsed);
+			usages.push(suppliedUsage(record(body)?.usage));
 		}
-		const text = await response.text();
-		const safeText = text.replaceAll(apiKey, "[redacted]");
-		if (!response.ok) throw new Error(`Qwen HTTP ${response.status}: ${safeText}`);
-		let body: unknown;
-		try {
-			body = JSON.parse(text);
-		} catch {
-			throw new Error(`Qwen returned invalid response JSON: ${safeText}`);
-		}
-		let decoded: unknown;
-		const reply = readReply(body);
-		try {
-			decoded = JSON.parse(unwrapJsonFence(reply));
-		} catch {
-			throw new Error(`Qwen returned invalid decision JSON: ${reply.replaceAll(apiKey, "[redacted]")}`);
-		}
-		const usage = suppliedUsage(record(body)?.usage);
+		const usage = combineUsage(usages);
 		return {
-			decisions: parseModelDecisions(decoded),
+			decisions,
 			model: { provider: "qwen-openai-compatible", modelId },
-			diagnostics: [],
-			modelCalls: 1,
+			diagnostics: plan.diagnostics,
+			modelCalls: plan.requests.length,
 			durationMs: Math.max(0, performance.now() - started),
 			...(usage === undefined ? {} : { usage }),
 		};
 	};
+}
+
+function validateRequestDecisions(input: JudgeInput, decisions: readonly ModelDecision[]): void {
+	const expected = new Set(input.candidates.map((candidate) => candidate.resource.resourceId));
+	const seen = new Set<string>();
+	const excerpts = new Set([
+		...input.anchorExcerpts.map((excerpt) => excerpt.excerptId),
+		...input.candidates.flatMap((candidate) => candidate.excerpts.map((excerpt) => excerpt.excerptId)),
+	]);
+	for (const decision of decisions) {
+		if (!expected.has(decision.resourceId) || seen.has(decision.resourceId)) {
+			throw new TypeError(`Unknown or duplicate decision resource ID in request: ${decision.resourceId}`);
+		}
+		seen.add(decision.resourceId);
+		for (const evidence of decision.evidence) {
+			if (!excerpts.has(evidence.excerptId)) {
+				throw new TypeError(`Evidence excerpt was not sent in this request: ${evidence.excerptId}`);
+			}
+		}
+	}
+	if (seen.size !== expected.size) throw new TypeError("Missing candidate decision in Qwen request");
+}
+
+function combineUsage(usages: readonly (ModelUsage | undefined)[]): ModelUsage | undefined {
+	const result: { inputTokens?: number; outputTokens?: number; totalTokens?: number } = {};
+	for (const field of ["inputTokens", "outputTokens", "totalTokens"] as const) {
+		const values = usages.map((usage) => usage?.[field]);
+		if (values.length > 0 && values.every((value): value is number => value !== undefined)) {
+			result[field] = values.reduce((sum, value) => sum + value, 0);
+		}
+	}
+	return Object.keys(result).length > 0 ? result : undefined;
 }
 
 function unwrapJsonFence(reply: string): string {

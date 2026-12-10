@@ -365,6 +365,8 @@ Each stored decision has one of four relations: `member`, `shared_reference`, `o
 
 Each judge request has a 60-second timeout. A slower model or a larger `--max-candidates` value can exceed it and fail with the provider's timeout error; lower `--max-candidates` or choose a faster model.
 
+Judge inputs larger than 64,000 characters are reduced to complete original excerpts and deduplicated clues, then sent in batches of at most four candidates. Excerpt IDs, text, source locations, content versions, and project context remain unchanged. The `relation-input-budgeted` diagnostic reports the reduction and batch count; omitted context can affect the decision. If no complete content excerpt fits for a source, the build fails explicitly. A later batch failure does not save partial decisions. `stats.modelCalls` and reported token usage include all successful batches, and citations to excerpts not sent in the corresponding batch are rejected.
+
 `build` and `show --query` use the existing index. Run `autorag refresh` first; neither subcommand indexes or installs anything.
 
 With `--json`, success prints `{ "ok": true, "schemaVersion": 1, "command": "relations.build", "data": ..., "diagnostics": [...], "stats": { "durationMs", "retrievalCalls", "modelCalls", "usage"? } }` on stdout. `command` is `relations.project.add`, `relations.project.list`, `relations.build`, `relations.show`, or `relations.correct`. A missing `usage` means the provider did not report it, not zero tokens. Errors print `{ "ok": false, "error": "..." }` on stderr with the underlying message unchanged.
